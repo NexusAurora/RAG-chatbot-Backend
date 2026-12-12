@@ -1,0 +1,37 @@
+services:
+  api:
+    build: .
+    command: uvicorn backend.main:app --host 0.0.0.0 --port 8000
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://chatbot:${POSTGRES_PASSWORD:-chatbot-dev-password}@postgres:5432/chatbot
+      REDIS_URL: redis://redis:6379/0
+      QDRANT_URL: http://qdrant:6333
+      UPLOAD_DIR: /app/data/uploads
+    ports: ["8000:8000"]
+    volumes:
+      - app-data:/app/data
+    networks: [chatbot]
+    restart: unless-stopped
+
+  worker:
+    build: .
+    command: arq backend.worker.WorkerSettings
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://chatbot:${POSTGRES_PASSWORD:-chatbot-dev-password}@postgres:5432/chatbot
+      REDIS_URL: redis://redis:6379/0
+      QDRANT_URL: http://qdrant:6333
+      UPLOAD_DIR: /app/data/uploads
+    volumes:
+      - app-data:/app/data
+    networks: [chatbot]
+    restart: unless-stopped
+
+volumes:
+  app-data:
+
+networks:
+  chatbot:
+    name: chatbot-net
+    external: true

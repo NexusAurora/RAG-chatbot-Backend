@@ -1,0 +1,51 @@
+from functools import lru_cache
+import json
+from pathlib import Path
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+
+    database_url: str = "postgresql+asyncpg://chatbot:chatbot@localhost:5432/chatbot"
+    redis_url: str = "redis://localhost:6379/0"
+    qdrant_url: str = "http://localhost:6333"
+    qdrant_collection: str = "company_documents"
+    cohere_api_key: str = ""
+    cohere_embed_model: str = "embed-english-v3.0"
+    cohere_chat_model: str = "command-a-03-2025"
+    upload_dir: str = "./data/uploads"
+    max_upload_mb: int = 25
+    chunk_size: int = 900
+    chunk_overlap: int = 150
+    cache_size: int = 100
+    top_k: int = 6
+    context_window_tokens: int = 100_000
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()
+
+
+settings = get_settings()
+
+CONTEXT_CONFIG_PATH = Path(settings.upload_dir).parent / "context_config.json"
+
+
+def get_context_window_tokens() -> int:
+    try:
+        value = json.loads(CONTEXT_CONFIG_PATH.read_text(encoding="utf-8")).get("context_window_tokens")
+        if isinstance(value, int) and 10 <= value <= 100_000:
+            return value
+    except (OSError, ValueError, AttributeError):
+        pass
+    return max(10, min(100_000, settings.context_window_tokens))
+
+
+def set_context_window_tokens(value: int) -> int:
+    value = max(10, min(100_000, int(value)))
+    CONTEXT_CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    CONTEXT_CONFIG_PATH.write_text(json.dumps({"context_window_tokens": value}, indent=2) + "\n", encoding="utf-8")
+    return value
