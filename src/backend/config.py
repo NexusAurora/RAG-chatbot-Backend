@@ -47,5 +47,34 @@ def get_context_window_tokens() -> int:
 def set_context_window_tokens(value: int) -> int:
     value = max(10, min(100_000, int(value)))
     CONTEXT_CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-    CONTEXT_CONFIG_PATH.write_text(json.dumps({"context_window_tokens": value}, indent=2) + "\n", encoding="utf-8")
+    try:
+        config = json.loads(CONTEXT_CONFIG_PATH.read_text(encoding="utf-8"))
+        if not isinstance(config, dict):
+            config = {}
+    except (OSError, ValueError):
+        config = {}
+    config["context_window_tokens"] = value
+    CONTEXT_CONFIG_PATH.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+    return value
+
+
+def get_custom_behavior() -> str:
+    try:
+        value = json.loads(CONTEXT_CONFIG_PATH.read_text(encoding="utf-8")).get("custom_behavior", "")
+        return value[:2_000] if isinstance(value, str) else ""
+    except (OSError, ValueError, AttributeError):
+        return ""
+
+
+def set_custom_behavior(value: str) -> str:
+    value = value[:2_000].strip()
+    try:
+        config = json.loads(CONTEXT_CONFIG_PATH.read_text(encoding="utf-8"))
+        if not isinstance(config, dict):
+            config = {}
+    except (OSError, ValueError):
+        config = {}
+    config["custom_behavior"] = value
+    CONTEXT_CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    CONTEXT_CONFIG_PATH.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
     return value

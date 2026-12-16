@@ -19,8 +19,9 @@ class DocumentOut(BaseModel):
 
 
 class ConversationMessage(BaseModel):
-    role: Literal["user", "assistant", "summary"]
+    role: Literal["user", "assistant"]
     text: str
+    is_summary: bool = False
 
 
 class ChatRequest(BaseModel):
@@ -30,6 +31,10 @@ class ChatRequest(BaseModel):
 
 class ContextSettings(BaseModel):
     context_window_tokens: int = Field(ge=10, le=100_000)
+
+
+class BehaviorSettings(BaseModel):
+    custom_behavior: str = Field(default="", max_length=2_000)
 
 
 class Citation(BaseModel):

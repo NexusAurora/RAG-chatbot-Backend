@@ -10,10 +10,10 @@ from fastapi.responses import FileResponse
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from backend.config import get_context_window_tokens, set_context_window_tokens, settings
+from backend.config import get_context_window_tokens, get_custom_behavior, set_context_window_tokens, set_custom_behavior, settings
 from backend.database import Base, engine, get_session
 from backend.models import Document
-from backend.schemas import ChatRequest, ChatResponse, ContextSettings, DocumentOut
+from backend.schemas import BehaviorSettings, ChatRequest, ChatResponse, ContextSettings, DocumentOut
 from backend.services import answer_question, estimate_tokens, summarize_conversation
 
 
@@ -56,6 +56,16 @@ async def read_context_settings():
 @app.put("/api/settings/context", response_model=ContextSettings)
 async def update_context_settings(body: ContextSettings):
     return ContextSettings(context_window_tokens=set_context_window_tokens(body.context_window_tokens))
+
+
+@app.get("/api/settings/behavior", response_model=BehaviorSettings)
+async def read_behavior_settings():
+    return BehaviorSettings(custom_behavior=get_custom_behavior())
+
+
+@app.put("/api/settings/behavior", response_model=BehaviorSettings)
+async def update_behavior_settings(body: BehaviorSettings):
+    return BehaviorSettings(custom_behavior=set_custom_behavior(body.custom_behavior))
 
 
 @app.post("/api/documents", response_model=DocumentOut, status_code=202)
@@ -142,10 +152,10 @@ async def chat(body: ChatRequest, session: AsyncSession = Depends(get_session)):
     context_limit = get_context_window_tokens()
     messages = [item.model_dump() for item in body.messages]
     messages.append({"role": "user", "text": question})
-    prior_summary = "\n".join(message["text"] for message in messages if message["role"] == "summary")
-    history = [message for message in messages if message["role"] != "summary"]
-    budget_size = estimate_tokens(prior_summary) + sum(estimate_tokens(message["text"]) for message in history)
-    summary = prior_summary
+    prior_summaries = [message for message in messages if message.get("is_summary")]
+    history = [message for message in messages if not message.get("is_summary")]
+    budget_size = sum(estimate_tokens(message["text"]) for message in messages)
+    summary_text = "\n".join(message["text"] for message in prior_summaries)
     if budget_size > context_limit and len(history) > 1:
         # Keep the latest user turn and as much recent history as fits in 70% of
         # the configured window, leaving room for the summary and model output.
@@ -161,15 +171,20 @@ async def chat(body: ChatRequest, session: AsyncSession = Depends(get_session)):
         kept.reverse()
         removed = history[:len(history) - len(kept)]
         if removed:
-            summary = await summarize_conversation(prior_summary, removed)
+            summary_input = [
+                {"role": "assistant", "text": item["text"]}
+                for item in prior_summaries
+            ] + removed
+            summary_text = await summarize_conversation(summary_input)
         history = kept
-    messages = ([{"role": "summary", "text": summary}] if summary else []) + history
+    messages = ([{"role": "assistant", "text": summary_text, "is_summary": True}] if summary_text else []) + history
     if count:
         answer, citations, cached = await answer_question(
             question,
             f"{count}:{latest.isoformat() if latest else ''}",
             "",
             messages[:-1],
+            get_custom_behavior(),
         )
     else:
         answer, citations, cached = "Upload a document and wait for processing before asking a question.", [], False
