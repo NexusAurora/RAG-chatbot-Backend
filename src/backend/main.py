@@ -8,18 +8,31 @@ from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from sqlalchemy import func, select
+from sqlalchemy import inspect
 from sqlalchemy.ext.asyncio import AsyncSession
+from qdrant_client import models
 
 from backend.config import get_context_window_tokens, get_custom_behavior, set_context_window_tokens, set_custom_behavior, settings
 from backend.database import Base, engine, get_session
-from backend.models import Document
-from backend.schemas import BehaviorSettings, ChatRequest, ChatResponse, ContextSettings, DocumentOut
-from backend.services import answer_question, estimate_tokens, summarize_conversation
+from backend.models import Chat, Document, Message
+from backend.schemas import BehaviorSettings, ChatCreate, ChatOut, ChatRequest, ChatResponse, ContextSettings, DocumentOut, MessageOut
+from backend.services import answer_question, embed_texts, estimate_tokens, qdrant, summarize_conversation
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     async with engine.begin() as connection:
+        # Keep the explicit chat_id/message_id column names when upgrading a
+        # database created by an earlier iteration of this feature.
+        tables = await connection.run_sync(lambda sync: set(inspect(sync).get_table_names()))
+        if "chats" in tables:
+            columns = await connection.run_sync(lambda sync: {column["name"] for column in inspect(sync).get_columns("chats")})
+            if "id" in columns and "chat_id" not in columns:
+                await connection.exec_driver_sql("ALTER TABLE chats RENAME COLUMN id TO chat_id")
+        if "messages" in tables:
+            columns = await connection.run_sync(lambda sync: {column["name"] for column in inspect(sync).get_columns("messages")})
+            if "id" in columns and "message_id" not in columns:
+                await connection.exec_driver_sql("ALTER TABLE messages RENAME COLUMN id TO message_id")
         await connection.run_sync(Base.metadata.create_all)
     yield
     await engine.dispose()
@@ -46,6 +59,29 @@ async def queue_job(function: str, *args):
 @app.get("/api/health")
 async def health():
     return {"status": "ok"}
+
+
+@app.get("/api/chats", response_model=list[ChatOut])
+async def list_chats(session: AsyncSession = Depends(get_session)):
+    result = await session.scalars(select(Chat).order_by(Chat.timestamp.desc()))
+    return list(result)
+
+
+@app.post("/api/chats", response_model=ChatOut, status_code=201)
+async def create_chat(body: ChatCreate, session: AsyncSession = Depends(get_session)):
+    chat = Chat(name=body.name.strip() or "New chat")
+    session.add(chat)
+    await session.commit()
+    await session.refresh(chat)
+    return chat
+
+
+@app.get("/api/chats/{chat_id}/messages", response_model=list[MessageOut])
+async def list_chat_messages(chat_id: uuid.UUID, session: AsyncSession = Depends(get_session)):
+    if not await session.get(Chat, chat_id):
+        raise HTTPException(404, "Chat not found")
+    result = await session.scalars(select(Message).where(Message.chat_id == chat_id).order_by(Message.order))
+    return list(result)
 
 
 @app.get("/api/settings/context", response_model=ContextSettings)
@@ -107,6 +143,44 @@ async def list_documents(session: AsyncSession = Depends(get_session)):
     return list(result)
 
 
+@app.get("/api/vectors")
+async def list_vectors(document_id: uuid.UUID | None = None, limit: int = 100, offset: str | None = None):
+    """Browse stored chunks and their vectors. Embeddings are returned for inspection."""
+    if not await qdrant.collection_exists(settings.qdrant_collection):
+        return {"collection": settings.qdrant_collection, "points": [], "next_offset": None}
+    collection = await qdrant.get_collection(settings.qdrant_collection)
+    conditions = []
+    if document_id:
+        conditions.append(models.FieldCondition(key="document_id", match=models.MatchValue(value=str(document_id))))
+    points, next_offset = await qdrant.scroll(
+        collection_name=settings.qdrant_collection,
+        scroll_filter=models.Filter(must=conditions) if conditions else None,
+        limit=max(1, min(limit, 500)), offset=offset, with_payload=True, with_vectors=True,
+    )
+    return {
+        "collection": settings.qdrant_collection,
+        "points_count": collection.points_count,
+        "vector_size": collection.config.params.vectors.size,
+        "next_offset": str(next_offset) if next_offset is not None else None,
+        "points": [{"id": str(point.id), "payload": point.payload or {}, "vector": point.vector} for point in points],
+    }
+
+
+@app.post("/api/vectors/search")
+async def search_vectors(body: dict):
+    query = str(body.get("query", "")).strip()
+    if not query:
+        raise HTTPException(422, "Search query cannot be empty")
+    if not await qdrant.collection_exists(settings.qdrant_collection):
+        return {"query": query, "results": []}
+    vector = (await embed_texts([query], "search_query"))[0]
+    hits = await qdrant.query_points(
+        collection_name=settings.qdrant_collection, query=vector,
+        limit=max(1, min(int(body.get("limit", 10)), 50)), with_payload=True, with_vectors=True,
+    )
+    return {"query": query, "results": [{"id": str(hit.id), "score": hit.score, "payload": hit.payload or {}, "vector": hit.vector} for hit in hits.points]}
+
+
 @app.get("/api/documents/{document_id}")
 async def get_document(document_id: uuid.UUID, session: AsyncSession = Depends(get_session)):
     document = await session.get(Document, document_id)
@@ -148,9 +222,13 @@ async def chat(body: ChatRequest, session: AsyncSession = Depends(get_session)):
     question = body.question.strip()
     if not question:
         raise HTTPException(422, "Question cannot be empty")
+    chat_record = await session.get(Chat, body.chat_id)
+    if not chat_record:
+        raise HTTPException(404, "Chat not found")
     count, latest = (await session.execute(select(func.count(Document.id), func.max(Document.updated_at)).where(Document.status == "ready"))).one()
     context_limit = get_context_window_tokens()
-    messages = [item.model_dump() for item in body.messages]
+    stored_messages = list(await session.scalars(select(Message).where(Message.chat_id == body.chat_id).order_by(Message.order)))
+    messages = [{"role": item.role, "text": item.content} for item in stored_messages]
     messages.append({"role": "user", "text": question})
     prior_summaries = [message for message in messages if message.get("is_summary")]
     history = [message for message in messages if not message.get("is_summary")]
@@ -178,8 +256,9 @@ async def chat(body: ChatRequest, session: AsyncSession = Depends(get_session)):
             summary_text = await summarize_conversation(summary_input)
         history = kept
     messages = ([{"role": "assistant", "text": summary_text, "is_summary": True}] if summary_text else []) + history
+    rag_trace = None
     if count:
-        answer, citations, cached = await answer_question(
+        answer, citations, cached, rag_trace = await answer_question(
             question,
             f"{count}:{latest.isoformat() if latest else ''}",
             "",
@@ -188,5 +267,16 @@ async def chat(body: ChatRequest, session: AsyncSession = Depends(get_session)):
         )
     else:
         answer, citations, cached = "Upload a document and wait for processing before asking a question.", [], False
+    # Persist the actual new turn after generation succeeds; generated summaries
+    # remain a context-management detail and are not stored as conversation turns.
+    next_order = len(stored_messages)
+    if next_order == 0:
+        chat_record.name = question[:80]
+    session.add_all([
+        Message(chat_id=chat_record.id, role="user", content=question, order=next_order),
+        Message(chat_id=chat_record.id, role="assistant", content=answer, order=next_order + 1),
+    ])
+    chat_record.timestamp = func.now()
+    await session.commit()
     messages.append({"role": "assistant", "text": answer})
-    return ChatResponse(answer=answer, citations=citations, cached=cached, messages=messages)
+    return ChatResponse(answer=answer, citations=citations, cached=cached, messages=messages, rag_trace=rag_trace)

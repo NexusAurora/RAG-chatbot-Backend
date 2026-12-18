@@ -25,8 +25,29 @@ class ConversationMessage(BaseModel):
 
 
 class ChatRequest(BaseModel):
+    chat_id: UUID
     question: str
-    messages: list[ConversationMessage] = Field(default_factory=list)
+
+
+class ChatCreate(BaseModel):
+    name: str = Field(default="New chat", max_length=255)
+
+
+class ChatOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: UUID
+    name: str
+    timestamp: datetime
+
+
+class MessageOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: UUID
+    role: Literal["user", "assistant"]
+    content: str
+    timestamp: datetime
+    chat_id: UUID
+    order: int
 
 
 class ContextSettings(BaseModel):
@@ -50,3 +71,4 @@ class ChatResponse(BaseModel):
     citations: list[Citation]
     cached: bool = False
     messages: list[ConversationMessage] = Field(default_factory=list)
+    rag_trace: dict | None = None
